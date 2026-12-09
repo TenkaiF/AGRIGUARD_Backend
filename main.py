@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 import io
 
-app = FastAPI(title="AGRIGUARD API", version="3.5")
+app = FastAPI(title="AGRIGUARD API", version="3.6")
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,8 +18,9 @@ app.add_middleware(
 # Load lightweight ONNX model session
 session = ort.InferenceSession("best.onnx", providers=["CPUExecutionProvider"])
 input_name = session.get_inputs()[0].name
+output_name = session.get_outputs()[0].name
 
-# Exact 8-Class Mapping matching your multi-crop model training order
+# 8-Class Mapping matching dataset structure
 CLASSES = {
     0: "Potato___Early_blight",
     1: "Potato___Late_blight",
@@ -177,17 +178,17 @@ DISEASE_INFO = {
 }
 
 def get_certainty_labels(confidence_pct: float):
-    # Adjusted threshold calibrated for 8-class outputs
-    if confidence_pct >= 50.0:
+    # Calibrated for ONNX multi-class output distributions
+    if confidence_pct >= 40.0:
         return {"en": "Very Certain", "bm": "Sangat Yakin"}
-    elif confidence_pct >= 30.0:
+    elif confidence_pct >= 25.0:
         return {"en": "Likely", "bm": "Kemungkinan Besar"}
     else:
         return {"en": "Uncertain", "bm": "Tidak Pasti"}
 
 @app.get("/")
 def root():
-    return {"status": "AGRIGUARD Multi-Crop Cloud API Active"}
+    return {"status": "AGRIGUARD Cloud API Active"}
 
 @app.post("/predict")
 async def predict_leaf_disease(
@@ -200,13 +201,13 @@ async def predict_leaf_disease(
     image_bytes = await file.read()
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     
-    # 1. Resize to 224x224
+    # 1. Resize image
     image = image.resize((224, 224), Image.Resampling.BILINEAR)
     
-    # 2. Scale pixel values to [0.0, 1.0]
+    # 2. Convert to float32 array scaled to [0.0, 1.0]
     img_np = np.array(image, dtype=np.float32) / 255.0
     
-    # 3. Transpose HWC [224, 224, 3] -> CHW [3, 224, 224] & Add Batch Dim [1, 3, 224, 224]
+    # 3. Transpose HWC [224, 224, 3] -> CHW [3, 224, 224] & Add Batch Dimension [1, 3, 224, 224]
     img_np = np.transpose(img_np, (2, 0, 1))
     img_np = np.expand_dims(img_np, axis=0)
     
@@ -214,22 +215,30 @@ async def predict_leaf_disease(
     outputs = session.run(None, {input_name: img_np})
     raw_output = outputs[0][0]
     
-    # 5. Apply Softmax to ensure valid 0-100% distribution across all 8 classes
+    # 5. Numerically stable Softmax calculation
     exp_logits = np.exp(raw_output - np.max(raw_output))
     softmax_probs = exp_logits / exp_logits.sum()
     
-    top1_index = int(np.argmax(softmax_probs))
-    confidence = float(softmax_probs[top1_index]) * 100
+    # 6. Filter index matching selected crop to prevent cross-crop misclassification
+    crop_prefix = crop_type.capitalize()
+    valid_indices = [idx for idx, name in CLASSES.items() if name.startswith(crop_prefix)]
     
-    print(f"DEBUG: Selected Crop={crop_type}, TopIndex={top1_index}, Class={CLASSES.get(top1_index)}, Conf={confidence:.2f}%")
-    
-    raw_class_name = CLASSES.get(top1_index, "Potato___healthy")
+    if valid_indices:
+        sub_probs = [softmax_probs[idx] for idx in valid_indices]
+        best_sub_idx = int(np.argmax(sub_probs))
+        top1_index = valid_indices[best_sub_idx]
+        confidence = float(softmax_probs[top1_index]) * 100
+    else:
+        top1_index = int(np.argmax(softmax_probs))
+        confidence = float(softmax_probs[top1_index]) * 100
+
+    raw_class_name = CLASSES.get(top1_index, f"{crop_prefix}___healthy")
     
     details = DISEASE_INFO.get(raw_class_name, {
         "disease_name": {"en": f"{crop_type.title()} Condition", "bm": f"Keadaan {crop_type.title()}"},
-        "severity": {"en": "Moderate", "bm": "Sederhana"},
-        "summary": {"en": "Condition detected.", "bm": "Keadaan dikesan."},
-        "treatment_today": {"en": ["Monitor plant health."], "bm": ["Pantau kesihatan tumbuhan."]}
+        "severity": {"en": "Healthy", "bm": "Sihat"},
+        "summary": {"en": "Leaf appears healthy.", "bm": "Daun kelihatan sihat."},
+        "treatment_today": {"en": ["Maintain regular plant care."], "bm": ["Kekalkan penjagaan tumbuhan berkala."]}
     })
     
     certainty = get_certainty_labels(confidence)
