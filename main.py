@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 import io
 
-app = FastAPI(title="AGRIGUARD API", version="3.2")
+app = FastAPI(title="AGRIGUARD API", version="3.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -15,9 +15,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Load lightweight ONNX model session
 session = ort.InferenceSession("best.onnx", providers=["CPUExecutionProvider"])
 input_name = session.get_inputs()[0].name
 
+# Exact 8-Class Mapping matching your multi-crop model training order
 CLASSES = {
     0: "Potato___Early_blight",
     1: "Potato___Late_blight",
@@ -30,6 +32,64 @@ CLASSES = {
 }
 
 DISEASE_INFO = {
+    "Potato___Early_blight": {
+        "disease_name": {"en": "Potato Early Blight", "bm": "Hawar Awal Kentang"},
+        "severity": {"en": "Moderate", "bm": "Sederhana"},
+        "summary": {
+            "en": "Fungal infection causing dark concentric spots on older leaves.",
+            "bm": "Jangkitan kulat yang menyebabkan bintik-bintik gelap bulat pada daun tua."
+        },
+        "treatment_today": {
+            "en": [
+                "Remove and destroy infected lower leaves immediately.",
+                "Avoid overhead irrigation to keep leaves dry.",
+                "Apply copper-based fungicide spray if rainfall is not expected."
+            ],
+            "bm": [
+                "Buang dan musnahkan daun bawah yang dijangkiti dengan segera.",
+                "Elakkan penyiraman dari atas untuk memastikan daun sentiasa kering.",
+                "Sembur racun kulat berasaskan kuprum jika hujan tidak dijangka."
+            ]
+        }
+    },
+    "Potato___Late_blight": {
+        "disease_name": {"en": "Potato Late Blight", "bm": "Hawar Lewat Kentang"},
+        "severity": {"en": "High / Critical", "bm": "Bahaya / Kritikal"},
+        "summary": {
+            "en": "Severe water-soaked lesions that can destroy crops rapidly in damp conditions.",
+            "bm": "Luka basah teruk yang boleh memusnahkan tanaman dengan cepat dalam keadaan lembap."
+        },
+        "treatment_today": {
+            "en": [
+                "Isolate affected plants immediately.",
+                "Apply systemic fungicide (e.g., Mancozeb) immediately.",
+                "Do not harvest tubers during wet conditions to prevent rot spread."
+            ],
+            "bm": [
+                "Asingkan tumbuhan yang terjejas dengan serta-merta.",
+                "Sembur racun kulat sistemik (contoh: Mancozeb) dengan segera.",
+                "Jangan dituai semasa keadaan basah untuk elak penyebaran reput."
+            ]
+        }
+    },
+    "Potato___healthy": {
+        "disease_name": {"en": "Healthy Potato Plant", "bm": "Pokok Kentang Sihat"},
+        "severity": {"en": "Healthy", "bm": "Sihat"},
+        "summary": {
+            "en": "Leaf appears healthy with no signs of fungal or bacterial infection.",
+            "bm": "Daun kelihatan sihat tanpa sebarang tanda jangkitan kulat atau bakteria."
+        },
+        "treatment_today": {
+            "en": [
+                "Maintain regular watering at soil level.",
+                "Continue standard fertilizer application schedule."
+            ],
+            "bm": [
+                "Kekalkan penyiraman berkala pada aras tanah.",
+                "Teruskan jadual pemupukan standard."
+            ]
+        }
+    },
     "Tomato___Early_blight": {
         "disease_name": {"en": "Tomato Early Blight", "bm": "Hawar Awal Tomato"},
         "severity": {"en": "Moderate", "bm": "Sederhana"},
@@ -113,78 +173,21 @@ DISEASE_INFO = {
             "en": ["Provide adequate sunlight and soil moisture.", "Monitor for flea beetles."],
             "bm": ["Sediakan cahaya matahari dan kelembapan tanah cukup.", "Pantau kumbang lompat."]
         }
-    },
-    "Potato___Early_blight": {
-        "disease_name": {"en": "Potato Early Blight", "bm": "Hawar Awal Kentang"},
-        "severity": {"en": "Moderate", "bm": "Sederhana"},
-        "summary": {
-            "en": "Fungal infection causing dark concentric spots on older leaves.",
-            "bm": "Jangkitan kulat yang menyebabkan bintik-bintik gelap bulat pada daun tua."
-        },
-        "treatment_today": {
-            "en": [
-                "Remove and destroy infected lower leaves immediately.",
-                "Avoid overhead irrigation to keep leaves dry.",
-                "Apply copper-based fungicide spray if rainfall is not expected."
-            ],
-            "bm": [
-                "Buang dan musnahkan daun bawah yang dijangkiti dengan segera.",
-                "Elakkan penyiraman dari atas untuk memastikan daun sentiasa kering.",
-                "Sembur racun kulat berasaskan kuprum jika hujan tidak dijangka."
-            ]
-        }
-    },
-    "Potato___Late_blight": {
-        "disease_name": {"en": "Potato Late Blight", "bm": "Hawar Lewat Kentang"},
-        "severity": {"en": "High / Critical", "bm": "Bahaya / Kritikal"},
-        "summary": {
-            "en": "Severe water-soaked lesions that can destroy crops rapidly in damp conditions.",
-            "bm": "Luka basah teruk yang boleh memusnahkan tanaman dengan cepat dalam keadaan lembap."
-        },
-        "treatment_today": {
-            "en": [
-                "Isolate affected plants immediately.",
-                "Apply systemic fungicide (e.g., Mancozeb) immediately.",
-                "Do not harvest tubers during wet conditions to prevent rot spread."
-            ],
-            "bm": [
-                "Asingkan tumbuhan yang terjejas dengan serta-merta.",
-                "Sembur racun kulat sistemik (contoh: Mancozeb) dengan segera.",
-                "Jangan dituai semasa keadaan basah untuk elak penyebaran reput."
-            ]
-        }
-    },
-    "Potato___healthy": {
-        "disease_name": {"en": "Healthy Plant", "bm": "Tumbuhan Sihat"},
-        "severity": {"en": "Healthy", "bm": "Sihat"},
-        "summary": {
-            "en": "Leaf appears healthy with no signs of fungal or bacterial infection.",
-            "bm": "Daun kelihatan sihat tanpa sebarang tanda jangkitan kulat atau bakteria."
-        },
-        "treatment_today": {
-            "en": [
-                "Maintain regular watering at soil level.",
-                "Continue standard fertilizer application schedule."
-            ],
-            "bm": [
-                "Kekalkan penyiraman berkala pada aras tanah.",
-                "Teruskan jadual pemupukan standard."
-            ]
-        }
     }
 }
 
 def get_certainty_labels(confidence_pct: float):
-    if confidence_pct >= 80.0:
+    # Adjusted threshold calibrated for 8-class outputs
+    if confidence_pct >= 50.0:
         return {"en": "Very Certain", "bm": "Sangat Yakin"}
-    elif confidence_pct >= 60.0:
+    elif confidence_pct >= 30.0:
         return {"en": "Likely", "bm": "Kemungkinan Besar"}
     else:
         return {"en": "Uncertain", "bm": "Tidak Pasti"}
 
 @app.get("/")
 def root():
-    return {"status": "AGRIGUARD Cloud API Active"}
+    return {"status": "AGRIGUARD Multi-Crop Cloud API Active"}
 
 @app.post("/predict")
 async def predict_leaf_disease(
@@ -197,7 +200,7 @@ async def predict_leaf_disease(
     image_bytes = await file.read()
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     
-    # 1. Resize image to 224x224
+    # 1. Resize to 224x224
     image = image.resize((224, 224), Image.Resampling.BILINEAR)
     
     # 2. Scale pixel values to [0.0, 1.0]
@@ -211,11 +214,14 @@ async def predict_leaf_disease(
     outputs = session.run(None, {input_name: img_np})
     raw_output = outputs[0][0]
     
-    # Direct readout (ONNX graph already outputs class probabilities)
-    top1_index = int(np.argmax(raw_output))
-    confidence = float(raw_output[top1_index]) * 100
+    # 5. Apply Softmax to ensure valid 0-100% distribution across all 8 classes
+    exp_logits = np.exp(raw_output - np.max(raw_output))
+    softmax_probs = exp_logits / exp_logits.sum()
     
-    print(f"DEBUG: Output={raw_output}, TopIndex={top1_index}, TrueConf={confidence:.2f}%")
+    top1_index = int(np.argmax(softmax_probs))
+    confidence = float(softmax_probs[top1_index]) * 100
+    
+    print(f"DEBUG: Selected Crop={crop_type}, TopIndex={top1_index}, Class={CLASSES.get(top1_index)}, Conf={confidence:.2f}%")
     
     raw_class_name = CLASSES.get(top1_index, "Potato___healthy")
     
