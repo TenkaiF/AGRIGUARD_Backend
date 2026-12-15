@@ -6,7 +6,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, ImageOps
 
-app = FastAPI(title="AGRIGUARD Diagnostic API", version="5.0")
+app = FastAPI(title="AGRIGUARD Specialist Diagnostic API", version="6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,42 +16,63 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-session = ort.InferenceSession("best.onnx", providers=["CPUExecutionProvider"])
-input_name = session.get_inputs()[0].name
+# Keep ONNX Runtime thread and RAM footprint low on Render free tier
+sess_opts = ort.SessionOptions()
+sess_opts.intra_op_num_threads = 1
+sess_opts.inter_op_num_threads = 1
 
-# Fallback alphabetical mapping matching Ultralytics training order
-DEFAULT_CLASSES = {
-    0: "Cabbage___Alternaria_leaf_spot",
-    1: "Cabbage___healthy",
-    2: "Potato___Early_blight",
-    3: "Potato___Late_blight",
-    4: "Potato___healthy",
-    5: "Tomato___Early_blight",
-    6: "Tomato___Late_blight",
-    7: "Tomato___healthy",
+MODEL_CONFIG = {
+    "potato": {
+        "path": "potato.onnx",
+        "fallback_classes": {
+            0: "Potato___Early_blight",
+            1: "Potato___Late_blight",
+            2: "Potato___healthy",
+        },
+    },
+    "tomato": {
+        "path": "tomato.onnx",
+        "fallback_classes": {
+            0: "Tomato___Early_blight",
+            1: "Tomato___Late_blight",
+            2: "Tomato___healthy",
+        },
+    },
+    "cabbage": {
+        "path": "cabbage.onnx",
+        "fallback_classes": {
+            0: "Cabbage___Alternaria_leaf_spot",
+            1: "Cabbage___healthy",
+        },
+    },
 }
 
-def load_onnx_class_names(sess) -> dict:
+CROP_ALIAS_MAP = {
+    "potato": "potato",
+    "kentang": "potato",
+    "tomato": "tomato",
+    "cabbage": "cabbage",
+    "kobis": "cabbage",
+    "kubis": "cabbage",
+}
+
+def load_specialist(path: str, fallback: dict) -> dict:
+    sess = ort.InferenceSession(path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+    classes = fallback
     meta_names = sess.get_modelmeta().custom_metadata_map.get("names")
     if meta_names:
         try:
             parsed = ast.literal_eval(meta_names)
-            if isinstance(parsed, dict) and len(parsed) == len(DEFAULT_CLASSES):
-                return {int(k): str(v) for k, v in parsed.items()}
+            if isinstance(parsed, dict) and len(parsed) == len(fallback):
+                classes = {int(k): str(v) for k, v in parsed.items()}
         except Exception:
             pass
-    return DEFAULT_CLASSES
+    return {"session": sess, "input_name": in_name, "classes": classes}
 
-CLASSES = load_onnx_class_names(session)
-
-# Map Android crop_type values to model class prefixes
-CROP_PREFIX_MAP = {
-    "cabbage": "Cabbage___",
-    "kobis": "Cabbage___",
-    "kubis": "Cabbage___",
-    "potato": "Potato___",
-    "kentang": "Potato___",
-    "tomato": "Tomato___",
+SPECIALISTS = {
+    crop: load_specialist(cfg["path"], cfg["fallback_classes"])
+    for crop, cfg in MODEL_CONFIG.items()
 }
 
 DISEASE_INFO = {
@@ -239,7 +260,11 @@ def get_certainty_labels(confidence_pct: float):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "model_classes": CLASSES}
+    return {
+        "status": "ok",
+        "architecture": "crop_routed_specialists",
+        "models": {crop: cfg["classes"] for crop, cfg in SPECIALISTS.items()},
+    }
 
 @app.post("/predict")
 async def predict_leaf_disease(
@@ -249,39 +274,35 @@ async def predict_leaf_disease(
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Uploaded file is not an image.")
 
+    crop_key = CROP_ALIAS_MAP.get(crop_type.strip().lower())
+    if not crop_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported crop_type '{crop_type}'. Use potato, tomato, or cabbage."
+        )
+
+    specialist = SPECIALISTS[crop_key]
+    classes = specialist["classes"]
+
     image_bytes = await file.read()
     tensor = preprocess_yolov8_cls(image_bytes)
 
-    raw_out = session.run(None, {input_name: tensor})[0][0]
+    raw_out = specialist["session"].run(None, {specialist["input_name"]: tensor})[0][0]
     probs = to_probabilities(raw_out)
 
-    crop_key = crop_type.strip().lower()
-    prefix = CROP_PREFIX_MAP.get(crop_key)
+    top_idx = int(np.argmax(probs))
+    top_class = classes[top_idx]
+    confidence_pct = float(probs[top_idx]) * 100.0
 
-    if prefix:
-        crop_indices = [i for i, name in CLASSES.items() if name.startswith(prefix)]
-    else:
-        crop_indices = list(CLASSES.keys())
-
-    crop_prob_mass = float(sum(probs[i] for i in crop_indices))
-    top_idx = max(crop_indices, key=lambda i: float(probs[i]))
-    top_class = CLASSES[top_idx]
-
-    # Conditional probability P(Disease | Crop), guarded against wrong-crop or non-leaf photos
-    if prefix and crop_prob_mass >= 0.35:
-        confidence_pct = (float(probs[top_idx]) / crop_prob_mass) * 100.0
-    else:
-        confidence_pct = float(probs[top_idx]) * 100.0
-
-    all_scores = {CLASSES[i]: round(float(probs[i]), 4) for i in range(len(CLASSES))}
-    print(f"CROP={crop_key} | MASS={crop_prob_mass:.3f} | TOP={top_class} ({confidence_pct:.1f}%) | SCORES={all_scores}")
+    all_scores = {classes[i]: round(float(probs[i]), 4) for i in range(len(classes))}
+    print(f"ROUTER={crop_key} | TOP={top_class} ({confidence_pct:.1f}%) | SCORES={all_scores}")
 
     details = DISEASE_INFO[top_class]
     certainty = get_certainty_labels(confidence_pct)
 
     return {
         "raw_class": top_class,
-        "selected_crop": crop_type,
+        "selected_crop": crop_key,
         "confidence_score": round(confidence_pct, 2),
         "disease_name": details["disease_name"],
         "certainty_level": certainty,
